@@ -275,9 +275,11 @@ export function buildAccessSnapshot(access?: AccessLike | null): AccessLike {
   return structuredClone(access || {});
 }
 
+type ConfigAfterWrite = { mode: "auto" } | { mode: "none"; reason: string };
+
 interface RuntimeConfigWriter {
   mutateConfigFile?: (options: {
-    afterWrite: { mode: "auto" };
+    afterWrite: ConfigAfterWrite;
     mutate: (draft: any) => void;
   }) => Promise<unknown>;
   current?: () => any;
@@ -287,11 +289,12 @@ interface RuntimeConfigWriter {
 
 async function writeOpenMaxConfig(
   config: RuntimeConfigWriter,
+  afterWrite: ConfigAfterWrite,
   update: (openmax: any) => void,
 ): Promise<void> {
   const mutate = (draft: any) => update(((draft.channels ??= {}).openmax ??= {}));
   if (typeof config.mutateConfigFile === "function") {
-    await config.mutateConfigFile({ afterWrite: { mode: "auto" }, mutate });
+    await config.mutateConfigFile({ afterWrite, mutate });
     return;
   }
   // Keep the host's live snapshot unchanged so the legacy writer can diff it.
@@ -306,7 +309,7 @@ export function writeOpenMaxOwner(
   memberId: string,
   name: string,
 ): Promise<void> {
-  return writeOpenMaxConfig(config, (openmax) => {
+  return writeOpenMaxConfig(config, { mode: "none", reason: "OpenMax applies Owner changes to the live bridge" }, (openmax) => {
     openmax.owner = { memberId, ...(name ? { name } : {}) };
   });
 }
@@ -315,7 +318,7 @@ export function writeOpenMaxAccess(
   config: RuntimeConfigWriter,
   access: AccessLike,
 ): Promise<void> {
-  return writeOpenMaxConfig(config, (openmax) => {
+  return writeOpenMaxConfig(config, { mode: "auto" }, (openmax) => {
     openmax.access = structuredClone(access);
   });
 }

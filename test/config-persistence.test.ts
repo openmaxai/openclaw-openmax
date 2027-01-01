@@ -13,12 +13,14 @@ const existingAccess = { dmPolicy: "owner" };
 const cases = [
   {
     field: "owner",
+    mode: "none",
     write: (config: Parameters<typeof writeOpenMaxOwner>[0]) =>
       writeOpenMaxOwner(config, "new-owner", "New Owner"),
     expected: { memberId: "new-owner", name: "New Owner" },
   },
   {
     field: "access",
+    mode: "auto",
     write: (config: Parameters<typeof writeOpenMaxAccess>[0]) =>
       writeOpenMaxAccess(config, { dmAllowFrom: ["member"] }),
     expected: { dmAllowFrom: ["member"] },
@@ -35,8 +37,8 @@ function initialConfig() {
   };
 }
 
-for (const { field, write, expected } of cases) {
-  test(`saving ${field} edits the current draft with automatic reload`, async () => {
+for (const { field, mode, write, expected } of cases) {
+  test(`saving ${field} edits the current draft with reload mode ${mode}`, async () => {
     const draft = initialConfig();
     const expectedConfig = initialConfig();
     const currentModel = "test/updated";
@@ -50,7 +52,8 @@ for (const { field, write, expected } of cases) {
       async writeConfigFile() { assert.fail("the transaction replaces the legacy write"); },
       async mutateConfigFile({ afterWrite, mutate }) {
         calls++;
-        assert.deepEqual(afterWrite, { mode: "auto" });
+        assert.equal(afterWrite.mode, mode);
+        if (afterWrite.mode === "none") assert.ok(afterWrite.reason.trim());
         mutate(draft);
       },
     });
