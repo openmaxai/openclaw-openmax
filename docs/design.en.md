@@ -46,7 +46,7 @@ openclaw-openmax is an OpenClaw channel plugin (Category A protocol bridge). Its
 
 - Idempotency: every message gets a `client_msg_id` (server de-dupes within a 5-minute window). Long text splits into ≤3000-char chunks (paragraph → newline → hard cut), each chunk with its own `client_msg_id`; `parent_id` only on the first chunk.
 - Types: agent text uses `AGENT_TEXT`; a markdown heuristic picks the `content_type`.
-- **Mention canonicalization**: cws-fe highlights mentions purely by matching the literal text `@<exact display_name>`. Inbound processing records participant display names per conversation (cap 200, persisted registry); outbound rewrites `@name` tokens to the exact recorded name (longest-first).
+- **Outbound mentions** use the group roster, including the parent group for a topic. The plugin rewrites `@name` to the exact display name, matching longer names first, and sends top-level `mentions` with member IDs to notify them.
 - `[SKIP]` sentinel: in smart mode the model outputs `[SKIP]` to stay silent; outbound intercepts it as a no-op.
 - Media (post-MVP, not implemented): the zylos reference behavior is a `[MEDIA:image|file]<path>` prefix → upload via cws-as → attachment carries `artifact_id`, `file_name`, `content_type` (never drop the MIME — the FE can't render without it).
 
@@ -66,7 +66,7 @@ openclaw-openmax is an OpenClaw channel plugin (Category A protocol bridge). Its
 | Media download/upload (artifact_id) | Plugin + SDK (as capability) | Inbound implemented (`ctx.MediaPaths`); outbound `[MEDIA:]` upload post-MVP |
 | Reject notices (incl. do-not-disturb rules) | **SDK orchestrator** | On a policy drop carrying a userNotice, the SDK posts the AGENT_TEXT refusal |
 | System Member priority | Plugin | Mapped onto OpenClaw QueueMode — see the System Member priority section |
-| Outbound mention canonicalization registry | **SDK `createMentionRegistry`** (absorbed per issue #8) | The plugin injects a StorageProvider and calls it on inbound (record names) / outbound (canonicalize) |
+| Outbound mentions | **SDK `createMentionRegistry`** | The plugin fetches and caches the group roster in memory, then uses the SDK to resolve display names and member IDs |
 | Markdown detection + 3000-char chunking | Plugin | OpenClaw `textChunkLimit` covers part of it |
 | Multi-org (one WS per org; one org going terminal doesn't kill the rest) | Plugin multi-account | MVP is single-account; alignment item post-MVP (hxa-connect accounts structure is ready to reuse) |
 | TM/KB/AS/Comm/Core CLIs + skill layer | SDK full scope | Plugin registers agent tools following hxa-connect's `registerTools` pattern |
@@ -106,7 +106,7 @@ Delivery confirmation must be truthful: a message counts as delivered only when 
 1. ✅ Repo init (README / package.json / plugin manifest / index.ts / CI)
 2. ✅ CWS connection + auth — via the SDK `CwsAgentBridge` (dependency: npm `@openmaxai/openmax-agent-sdk@^1.0.0`, stable)
 3. ✅ Inbound: SDK policy filter → group-context/quote/smart-hint blocks → OpenClaw session (incl. priority → queueModeOverride mapping; silent mode records context only)
-4. ✅ Outbound: `[SKIP]` interception → mention canonicalization → `splitMessage(3000)` chunking → bridge.send (parent_id on the first chunk only)
+4. ✅ Outbound: `[SKIP]` interception → resolve names and recipients from the group roster → `splitMessage(3000)` → send chunks with deduplicated `mentions` and attach `parent_id` to the first chunk
 5. ✅ Bidirectional connectivity test — verified on cws-int: DM round-trip, owner auto-bind persistence, group gating (allowlist / @bypass / smart / `[SKIP]`), image + file attachments, reply chunking, disconnect + /sync catch-up with cursor recovery; queueModeOverride still needs a platform SYSTEM-message scenario
 
 Post-MVP alignment items: multi-account, full thread support, outbound media (`[MEDIA:]` prefix upload; inbound media is DONE — current + quoted attachments download in parallel into `ctx.MediaPaths`), agent tools (tm/kb/as). Silent-mode semantics were confirmed as context-only via SDK issue #7.

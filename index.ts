@@ -19,10 +19,10 @@ import {
   CwsAgentBridge,
   CwsHttpClient,
   TokenManager,
-  createMentionRegistry,
   parseEndpoint,
   splitMessage,
 } from "@openmaxai/openmax-agent-sdk";
+import { createOutboundMentions, type Mention, type MentionResolution } from "./outbound-mentions.ts";
 
 // Pure helpers (context framing, media labels, priority mapping, [SKIP]) live
 // in helpers.ts so they run under `node --test` without the OpenClaw host.
@@ -111,7 +111,7 @@ const PLUGIN_VERSION: string = (() => {
 const DEFAULT_CONTEXT_MESSAGES = 5;
 const ACCOUNT_ID = "default"; // MVP is single-account; multi-account is a post-MVP alignment item
 
-// ─── Small file-backed stores (StorageProvider + session + mentions) ─────────
+// ─── Small file-backed stores (StorageProvider + session) ─────────
 function readJson(file: string): any {
   try {
     return JSON.parse(fs.readFileSync(file, "utf8"));
@@ -151,37 +151,6 @@ function fileStorage(file: string) {
       writeJson(file, kv);
     },
   };
-}
-
-// ─── Outbound @mention canonicalization ──────────────────────
-// SDK createMentionRegistry (absorbed there per issue #8): records the display
-// names seen inbound and canonicalizes `@name` tokens on outbound so cws-fe's
-// literal-display-name matcher highlights them. Backed by the plugin's kv store.
-let _mentionRegistry: any = null;
-function getMentionRegistry(): any {
-  if (!_mentionRegistry) {
-    _mentionRegistry = createMentionRegistry({
-      storage: fileStorage(path.join(getDataDir(), "kv.json")),
-      log: (...a: any[]) => console.log("[openmax]", ...a),
-    });
-  }
-  return _mentionRegistry;
-}
-
-async function recordParticipants(conversationId: string, names: Array<string | undefined>): Promise<void> {
-  try {
-    await getMentionRegistry().recordParticipants(conversationId, names.filter(Boolean) as string[]);
-  } catch {
-    /* best-effort: registry failures must never break message handling */
-  }
-}
-
-async function resolveMentions(text: string, conversationId: string): Promise<string> {
-  try {
-    return await getMentionRegistry().resolveMentions(text, conversationId);
-  } catch {
-    return text;
-  }
 }
 
 // ─── Inbound media (attachments → local files the model can see) ─────────────
@@ -521,11 +490,7 @@ async function deliverInbound(msg: any, _endpoint: string, priority?: 1 | 2 | 3)
   const groupName = msg.decision?.groupCfg?.name || msg.conversation?.name;
   const senderName = msg.senderDisplayName || msg.senderId || "unknown";
 
-  // Record participant names for outbound @mention canonicalization.
-  void recordParticipants(msg.conversationId, [senderName]);
-
-  // mode=silent: consume without waking the agent — only the sender name (already
-  // recorded above) is captured; history is re-fetched from CWS on the next
+  // mode=silent: consume without waking the agent. History is re-fetched from CWS on the next
   // non-silent delivery, so nothing is lost. (SDK semantics: decideInbound passes
   // silent through with mode surfaced and leaves interpretation to the adapter;
   // confirm with the SDK owner.) ok:true is the intended ACK here.
@@ -540,7 +505,6 @@ async function deliverInbound(msg: any, _endpoint: string, priority?: 1 | 2 | 3)
       fetchGroupContext(st, msg.orgId, msg.conversationId, msg.seq, acct.contextMessages ?? DEFAULT_CONTEXT_MESSAGES),
       [],
     );
-    void recordParticipants(msg.conversationId, blocks.groupContext.map((m) => m.senderName));
   }
   if (msg.parentMessageId && msg.conversationType !== "thread") {
     blocks.quoted = await withTimeout(
@@ -663,8 +627,10 @@ async function deliverInbound(msg: any, _endpoint: string, priority?: 1 | 2 | 3)
 }
 
 // ─── Outbound: OpenClaw → CWS ────────────────────────────────
+const mentionResolvers = new WeakMap<object, ReturnType<typeof createOutboundMentions>>();
+
 async function sendOutbound(
-  sender: { comm: any },
+  sender: { comm: any; http: any },
   endpoint: string,
   text: string,
   opts: { replyTo?: string } = {},
@@ -673,8 +639,31 @@ async function sendOutbound(
   // A thread is its own conversation — send into it; else the parent conversation.
   const conversationId = ep.threadConversationId || ep.conversationId;
   const replyTo = opts.replyTo || ep.replyTo || ep.parentMessageId;
-  const canonical = await resolveMentions(text, conversationId);
-  const chunks: string[] = splitMessage(canonical);
+  let resolved: MentionResolution = { text, mentions: [] };
+  if (text.includes("@")) {
+    let resolve = mentionResolvers.get(sender.http);
+    if (!resolve) {
+      const http = sender.http;
+      resolve = createOutboundMentions((path) => http.get(http.apiPath(path)));
+      mentionResolvers.set(http, resolve);
+    }
+    resolved = await resolve(text, conversationId);
+  }
+  let chunks: string[] = splitMessage(resolved.text);
+  let chunkMentions: Mention[][] = [];
+  if (resolved.resolveChunk && resolved.mentions.length) {
+    const remaining = new Map(resolved.mentions.map((mention) => [mention.member_id, mention]));
+    try {
+      for (const chunk of chunks) {
+        const { mentions } = await resolved.resolveChunk(chunk);
+        chunkMentions.push(mentions.filter((mention) => remaining.delete(mention.member_id)));
+      }
+      chunkMentions.at(-1)?.push(...remaining.values());
+    } catch {
+      chunks = splitMessage(text);
+      chunkMentions = [];
+    }
+  }
   let firstId = "";
   for (let i = 0; i < chunks.length; i++) {
     // CommService.send: markdown auto-detect + client_msg_id idempotency.
@@ -683,6 +672,7 @@ async function sendOutbound(
       conversationId,
       content: chunks[i],
       ...(i === 0 && replyTo ? { replyTo } : {}),
+      ...(chunkMentions[i]?.length ? { mentions: chunkMentions[i] } : {}),
     });
     if (i === 0) firstId = res?.id || res?.message_id || res?.message?.id || "";
   }

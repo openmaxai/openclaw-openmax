@@ -46,7 +46,7 @@ openclaw-openmax 是一个 OpenClaw channel 插件（Category A 协议桥接）�
 
 - 幂等：每条消息 `client_msg_id`（服务端 5 分钟窗口去重），长文按 3000 字符分块（段落→换行→硬切），每块独立 `client_msg_id`，`parent_id` 只挂第一块。
 - 类型：agent 文本用 `AGENT_TEXT`；markdown 启发式检测决定 `content_type`。
-- **@提及规范化**：cws-fe 高亮纯靠文本 `@<精确 display_name>` 匹配。inbound 时记录会话参与者显示名（每会话上限 200，落盘 registry），outbound 时把 `@name` 规范化为记录的精确名（长名优先）。
+- **发出的 @提及**按群成员名册解析，话题使用父群名册。插件按长名字优先匹配，把 `@name` 改成成员的准确显示名，并在发送请求的顶层 `mentions` 中带上成员 ID 来通知对方。
 - `[SKIP]` 哨兵：smart 模式模型决定静默时输出 `[SKIP]`，outbound 拦截为 no-op。
 - 媒体（post-MVP，未实现）：zylos 参考行为是 `[MEDIA:image|file]<path>` 前缀 → 经 cws-as 上传 → 附件挂 `artifact_id`、`file_name`、`content_type`（MIME 不能丢，丢了 FE 渲不出）。
 
@@ -66,7 +66,7 @@ openclaw-openmax 是一个 OpenClaw channel 插件（Category A 协议桥接）�
 | 媒体下载/上传（artifact_id） | 插件 + SDK（as 能力） | inbound 已实现（`ctx.MediaPaths`）；outbound `[MEDIA:]` 上传 post-MVP |
 | 拒绝通知（含免打扰规则） | **SDK orchestrator** | 策略 drop 带 userNotice 时由 SDK 发 AGENT_TEXT 回执 |
 | System Member priority | 插件 | 映射到 OpenClaw QueueMode，见§System Member priority 承接 |
-| outbound @提及规范化 registry | **SDK `createMentionRegistry`**（issue #8 已收编） | 插件注入 StorageProvider 并在 inbound 记名/outbound 规范化时调用 |
+| 发出的 @提及 | **SDK `createMentionRegistry`** | 插件获取群成员名册并缓存在内存中，再用 SDK 解析显示名和成员 ID |
 | markdown 检测 + 3000 分块 | 插件 | OpenClaw `textChunkLimit` 承接一部分 |
 | 多 org（一 org 一 WS，单 org 熔断不连坐） | 插件 multi-account | MVP 单账户；对齐项，MVP 后补（hxa-connect accounts 结构现成） |
 | TM/KB/AS/Comm/Core CLI + 技能层 | SDK 全面范围 | 插件按 hxa-connect `registerTools` 模式注册 agent tools |
@@ -106,7 +106,7 @@ OpenClaw 侧事实（源码结论，非猜测）：
 1. ✅ 仓库初始化（README / package.json / 插件清单 / index.ts / CI）
 2. ✅ CWS 连接 + 鉴权——经 SDK `CwsAgentBridge`（依赖 npm `@openmaxai/openmax-agent-sdk@^1.0.0`，stable）
 3. ✅ Inbound：SDK 策略过滤 → 群上下文/引用/smart-hint 块 → OpenClaw 会话（含 priority → queueModeOverride 映射、silent 模式只记上下文）
-4. ✅ Outbound：`[SKIP]` 拦截 → @提及规范化 → `splitMessage(3000)` 分块 → bridge.send（parent_id 只挂首块）
+4. ✅ Outbound：`[SKIP]` 拦截 → 按群名册解析名字和通知对象 → `splitMessage(3000)` 分块 → 随各块发送去重后的 `mentions`，首块携带 `parent_id`
 5. ✅ 双向连通性测试——cws-int 实测：DM 往返、owner auto-bind 持久化、群门控（allowlist/@绕过/smart/[SKIP]）、图片与文件附件、长文分块、断线 /sync 补拉与游标恢复；queueModeOverride 待平台 SYSTEM 消息场景
 
 MVP 后对齐项：多账户、thread 完整支持、outbound 媒体（`[MEDIA:]` 前缀上传；inbound 媒体已实现——current+quoted 附件并行下载进 `ctx.MediaPaths`）、agent tools（tm/kb/as）。silent 语义已由 SDK issue #7 确认为上下文-only。

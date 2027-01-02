@@ -18,7 +18,7 @@ Part of the OpenMax agent-runtime integration family (`openclaw-openmax`, `herme
 - 🧵 **Context blocks** — group history, quoted replies, and smart-mode hints framed for the agent
 - ⚡ **System Member priority** — urgent/high platform signals steer into (or optionally interrupt) a busy session
 - 🔁 **No silent message loss** — SDK inbox-ledger dedupe + `/sync` catch-up across disconnects and restarts
-- 📤 **Outbound** — @mention canonicalization, markdown auto-detect, 3000-char chunking; works from the gateway and the `openclaw message send` CLI
+- 📤 **Outbound** — group @mentions use the member roster to match names and notify recipients, with markdown auto-detect and 3000-char chunking; works from the gateway and the `openclaw message send` CLI
 
 ## Architecture
 
@@ -31,7 +31,7 @@ openclaw-openmax (this plugin)
     │  inbound:  InboundDelivery.deliver() → group-context/quote/smart-hint blocks
     │            → OpenClaw Channel Router → Agent Session
     │            (System Member priority → per-message queue-mode override)
-    │  outbound: agent reply → @mention canonicalization + chunking → bridge.send()
+    │  outbound: agent reply → resolve @names from the group roster → send chunks with mentions
 ```
 
 Same two-layer pattern as [openclaw-hxa-connect](https://github.com/coco-xyz/openclaw-hxa-connect): the SDK owns the protocol/connection, the plugin owns routing and policy.
