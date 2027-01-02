@@ -39,7 +39,10 @@ function server(stored = true) {
       attempts.push(structuredClone(payload));
       await fake.beforeReport(payload);
       reports.push(structuredClone(payload));
-      policy = { ...structuredClone(payload), updated_at: Number(policy.updated_at) + 1 };
+      policy = {
+        ...structuredClone({ ...payload, groups: payload.group_scope === "disabled" ? [] : payload.groups }),
+        updated_at: Number(policy.updated_at) + 1,
+      };
     },
   };
   return fake;
@@ -109,7 +112,7 @@ test("events from one save produce one report and one config write containing bo
   assert.equal((await fake.read()).dm_policy, "open");
   assert.equal((await fake.read()).group_scope, "disabled");
   assert.deepEqual(await fake.read(), {
-    ...initialPolicy, dm_policy: "open", group_scope: "disabled", updated_at: 2,
+    ...initialPolicy, dm_policy: "open", group_scope: "disabled", groups: [], updated_at: 2,
   });
   assert.equal(account.writes[0].dmPolicy, "open");
   assert.equal(account.writes[0].groupPolicy, "disabled");

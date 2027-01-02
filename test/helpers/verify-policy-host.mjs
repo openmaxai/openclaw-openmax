@@ -35,7 +35,11 @@ function policyFixture() {
         attempts.push(body);
         if (attempts.length === 1) await blockedReport;
         reports.push(body);
-        policy = { ...body, updated_at: policy.updated_at + 1 };
+        policy = {
+          ...body,
+          groups: body.group_scope === "disabled" ? [] : body.groups,
+          updated_at: policy.updated_at + 1,
+        };
         reply({});
         return true;
       }
@@ -68,9 +72,14 @@ async function sameProcess(host) {
       context.start();
       await ready(context);
       const pid = context.pid();
+      const acceptedWrites = () => context.logs.filter((line) =>
+        /config source revision \d+ accepted \(write\)/.test(line)).length;
+      await context.until(() => acceptedWrites() > 0, "host acceptance of startup policy write");
+
+      const startupWrites = acceptedWrites();
       edit(context, "dm_policy_changed", { policy: "owner" });
       await expectPersisted(context, server, 1, "owner");
-      await delay(800);
+      await context.until(() => acceptedWrites() > startupWrites, "host acceptance of policy edit write");
       assert.equal(context.fixture.connections.length, 1, "plugin-generated access write reloaded account");
 
       // The host still sees the config snapshot from before the plugin's none write.

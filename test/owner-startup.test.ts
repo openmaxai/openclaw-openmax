@@ -15,6 +15,7 @@ interface Scenario {
   waitForMember?: Promise<void>;
   waitForTicket?: Promise<void>;
   missingMemberId?: boolean;
+  emptyPolicy?: boolean;
   policy?: { dm_policy: string; group_scope: string; group_allowlist: string[]; groups: unknown[]; updated_at: number };
   reports?: unknown[];
   policyRead?: () => Promise<void>;
@@ -58,6 +59,7 @@ const sdk = {
       if (path.endsWith("/policy")) {
         await scenario.policyRead?.();
         if (scenario.usePolicyFetch) return (await this.options.fetch!("http://127.0.0.1" + path)).json();
+        if (scenario.emptyPolicy) return {};
         return scenario.policy ?? { dm_policy: "owner", updated_at: 1 };
       }
       scenario.steps.push(`read:${path}`);
@@ -451,6 +453,30 @@ test("a cancelled startup does not persist a late policy response", { timeout: 1
   await done;
   pending.resolve();
   await setImmediate();
+  assert.ok(!steps.includes("write-access:none"));
+  assert.ok(!steps.includes("start"));
+});
+
+test("a cancelled startup does not report local policy after a late empty response", { timeout: 1_000 }, async (t) => {
+  const pending = deferred();
+  const reads = deferred();
+  const reports: unknown[] = [];
+  const { controller, done, steps } = begin(t, {
+    policyRead: () => {
+      reads.resolve();
+      return pending.promise;
+    },
+    emptyPolicy: true,
+    initialAccess: { dmPolicy: "open", groupPolicy: "allowlist" },
+    reports,
+  });
+  t.after(pending.resolve);
+  await reads.promise;
+  controller.abort();
+  await done;
+  pending.resolve();
+  await setImmediate();
+  assert.deepEqual(reports, [], "cancelled startup issued a policy PUT");
   assert.ok(!steps.includes("write-access:none"));
   assert.ok(!steps.includes("start"));
 });

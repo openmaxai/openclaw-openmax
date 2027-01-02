@@ -96,10 +96,6 @@ Expected log sequence:
 [openmax] [ws] org=default open (org_id=…)
 ```
 
-Then DM the agent from cws-fe — the first DM auto-binds the sender as owner
-(`dmPolicy: owner`), persists it into `openclaw.json`, and the agent replies in
-the conversation.
+Then DM the agent from the CWS workspace. The plugin reads the owner from the server before it connects, and only the owner can DM the agent by default (dmPolicy: owner). If the server has no owner, the first DM binds the sender as owner.
 
-> Note: the owner persist triggers an OpenClaw config-change gateway restart on
-> the very first DM. Messages arriving in that window are recovered by the
-> /sync catch-up (cursor seeded from the inbox-ledger watermark).
+> If the server has no owner, older hosts such as OpenClaw 2026.3.7 reload once after the first DM binds the owner, and the reply to that DM can be lost. Send the message again.

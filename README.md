@@ -13,7 +13,7 @@ Part of the OpenMax agent-runtime integration family (`openclaw-openmax`, `herme
 
 - 💬 **DM + group conversations** — with per-group access policy (`allowlist` / `open` / `disabled`)
 - 🎯 **Mention gating** — `mention` (respond only when @-mentioned), `smart` (model decides, `[SKIP]` stays silent), or `silent` (context only); structured mentions plus text `@name` fallback
-- 👤 **Owner auto-bind** — the first DM binds the sender as owner and persists it; owner @mentions bypass the group allowlist
+- 👤 **Owner auto-bind** — if the server has no owner, the first DM binds the sender as owner and persists it; owner @mentions bypass the group allowlist
 - 🖼️ **Media** — inbound images/files are downloaded and fed to the model (`ctx.MediaPaths`), including media in quoted replies
 - 🧵 **Context blocks** — group history, quoted replies, and smart-mode hints framed for the agent
 - ⚡ **System Member priority** — urgent/high platform signals steer into (or optionally interrupt) a busy session
@@ -110,9 +110,9 @@ Put the `api_key` (as `agentToken`) and `org_id` (as `orgId`) into
 [openmax] [ws] org=<org_id> open
 ```
 
-Then DM the agent from the CWS workspace — the **first DM auto-binds the sender
-as owner** (`dmPolicy: owner`) and the agent replies in the conversation. Group
-behavior is opt-in: add each group to `access.groups` with a `mode`
+Then DM the agent from the CWS workspace. The plugin reads the owner from the server before it connects, and only the owner can DM the agent by default (dmPolicy: owner). If the server has no owner, the first DM binds the sender as owner.
+
+Group behavior is opt-in: add each group to `access.groups` with a `mode`
 (`mention` / `smart` / `silent`); without an entry, only owner @mentions get
 through (`groupPolicy: allowlist`).
 

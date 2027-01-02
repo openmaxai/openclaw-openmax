@@ -258,6 +258,8 @@ interface BridgeState {
 }
 
 let state: BridgeState | null = null;
+// A "none" write leaves the old config object in use when the host restarts
+// only the account. Keep the saved Owner with that object until the host replaces it.
 const savedOwners = new WeakMap<object, NonNullable<OpenMaxChannelConfig["owner"]>>();
 
 // REST-only stack for processes without a running gateway bridge (e.g.
@@ -883,7 +885,7 @@ async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: 
       },
       // agent.config.* platform events (page/admin policy edits + owner_changed).
       // The SDK classifies + target-checks the frame and hands us {event,data};
-      // handleConfigEvent mutates this same orgConfig live and persists.
+      // Access edits are applied live, then reported before the config is written.
       onConfigEvent: (oc: any, evt: { event: string; data: any }) => handleConfigEvent(st, oc, evt),
       onOrgTerminated: (org: any, code: number, reason: string) => {
         log?.error?.(`openmax: org ${org?.org_id} terminated code=${code} reason="${reason || ""}"`);
@@ -913,7 +915,10 @@ async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: 
     getAccess: () => orgConfig.access,
     setAccess: (access) => { orgConfig.access = access; },
     getServerPolicy: () => policyHttp.getForOrg(orgConfig.org_id, policyPath("policy")),
-    putReportedPolicy: (payload) => policyHttp.putForOrg(orgConfig.org_id, policyPath("reported-policy"), payload),
+    putReportedPolicy: async (payload) => {
+      if (signal?.aborted && state !== st) signal.throwIfAborted();
+      return policyHttp.putForOrg(orgConfig.org_id, policyPath("reported-policy"), payload);
+    },
     persistAccess: async (access) => {
       if (signal?.aborted && state !== st) return;
       await persistAccess(st, access);

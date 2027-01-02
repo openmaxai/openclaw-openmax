@@ -148,7 +148,11 @@ export async function startOwnerFixture(record, readOwner, { serverOwner = owner
       if (await route?.({ path, method, body, reply: (payload, status) => replyJson(response, payload, status) })) return;
       if (path === `/agents/${agentId}/policy` && method === "GET") return replyJson(response, policy);
       if (path === `/agents/${agentId}/reported-policy` && method === "PUT") {
-        policy = { ...body, updated_at: policy.updated_at + 1 };
+        policy = {
+          ...body,
+          groups: body.group_scope === "disabled" ? [] : body.groups,
+          updated_at: policy.updated_at + 1,
+        };
         return replyJson(response, {});
       }
       // Optional SDK online/metric reporting may differ across locked SDKs.

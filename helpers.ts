@@ -580,16 +580,6 @@ interface PolicyTransport {
   warn?: (message: string) => void;
 }
 
-export interface ReconcileOutcome {
-  action: "seed" | "adopt" | "push" | "noop" | "skipped" | "failed";
-  reason: string;
-  /** Marker to keep. Unchanged from the input when the round failed, so the
-   *  next cycle retries instead of believing it succeeded. */
-  marker: ReconcileMarker;
-  /** How many PUTs were actually issued (0 whenever the read failed). */
-  puts: number;
-}
-
 function errorText(err: any): string {
   const parts = [err?.message ? String(err.message) : ""];
   const body = err?.body;
@@ -605,30 +595,25 @@ function errorText(err: any): string {
 }
 
 async function reportAgentPolicy(
-  deps: Pick<PolicyTransport, "putReportedPolicy" | "log" | "warn"> & { marker: ReconcileMarker },
-  decision: ReconcileDecision,
-): Promise<ReconcileOutcome> {
+  deps: Pick<PolicyTransport, "putReportedPolicy" | "log" | "warn">,
+  payload: ReportedPolicyPayload,
+): Promise<boolean> {
   const log = deps.log || (() => {});
   const warn = deps.warn || (() => {});
-  let payload = decision.payload!;
-  let puts = 0;
   for (let round = 0; round < 2; round++) {
-    puts++;
     try {
       await deps.putReportedPolicy(payload);
       log(
-        `policy reported (${decision.action}): dmPolicy=${payload.dm_policy}, groupScope=${payload.group_scope}, groups=${payload.groups.length}`,
+        `policy reported (push): dmPolicy=${payload.dm_policy}, groupScope=${payload.group_scope}, groups=${payload.groups.length}`,
       );
-      return { action: decision.action, reason: decision.reason, marker: decision.marker, puts };
+      return true;
     } catch (err: any) {
       const status = Number(err?.status) || 0;
       const detail = errorText(err);
       const blamed = status >= 400 && status < 500 ? findReportedGroupInDetail(payload, detail) : undefined;
       if (blamed && round === 0) {
-        // The server names a conversation it will not accept — most often the
-        // agent has been removed from that group, which cws-comm reports as a
-        // 404 from verifyAgentGroupMember. Drop that one group and report the
-        // rest, so one stale membership cannot block the whole policy.
+        // The server skips groups the agent has left. If a rejection still
+        // names a reported group, drop that one group and retry the rest.
         warn(`policy report rejected (${status}) over group ${blamed}: ${detail} — dropping it and retrying once`);
         payload = dropGroupFromReport(payload, blamed);
         continue;
@@ -646,11 +631,10 @@ async function reportAgentPolicy(
       } else {
         warn(`policy report failed (status=${status || "none"}): ${detail}`);
       }
-      return { action: "failed", reason: `report failed with status ${status || "none"}`, marker: deps.marker, puts };
+      return false;
     }
   }
-  // Unreachable: the loop either returns or breaks out via the failure path.
-  return { action: "failed", reason: "report retry exhausted", marker: deps.marker, puts };
+  return false;
 }
 
 const POLICY_DEBOUNCE_MS = 1_000;
@@ -794,28 +778,22 @@ export class PolicySync {
     const revision = this.revision;
     const access = buildAccessSnapshot(this.options.getAccess());
     const localFingerprint = policyFingerprint(access);
-    const outcome = await reportAgentPolicy({
+    const succeeded = await reportAgentPolicy({
       ...this.options,
-      marker: this.marker,
       putReportedPolicy: (payload) => {
         if (this.closed) throw new Error("account stopped");
         return this.options.putReportedPolicy(payload);
       },
-    }, {
-      action: "push",
-      reason: "report current access policy",
-      marker: { ...this.marker, localFingerprint },
-      payload: buildReportedPolicy(access),
-    });
+    }, buildReportedPolicy(access));
     if (this.closed) return;
-    if (outcome.action === "failed") {
+    if (!succeeded) {
       if (this.revision === revision) this.scheduleRetry();
       return;
     }
 
     this.reported = revision;
     this.retryMs = POLICY_INITIAL_RETRY_MS;
-    this.marker = outcome.marker;
+    this.marker = { ...this.marker, localFingerprint };
     try {
       const server = await this.readPolicy();
       if (this.closed) return;
