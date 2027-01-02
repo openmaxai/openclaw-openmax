@@ -6,7 +6,6 @@ import {
   SMART_MODE_HINT,
   type AccessLike,
   type ReconcileMarker,
-  type ReportedPolicyPayload,
   type ServerPolicySnapshot,
   applyConfigEvent,
   buildAccessSnapshot,
@@ -21,7 +20,6 @@ import {
   labelMedia,
   normalizeUpdatedAt,
   policyFingerprint,
-  reconcileAgentPolicy,
   resolveQueueModeOverride,
   serverPolicyToAccess,
 } from "../helpers.ts";
@@ -104,6 +102,8 @@ test("dm_allowlist_changed add/remove/set mutate dmAllowFrom", () => {
   applyConfigEvent(a, "agent.config.dm_allowlist_changed", { action: "set", member_ids: ["z"] });
   assert.deepEqual(a.dmAllowFrom, ["z"]);
   assert.equal(applyConfigEvent(a, "agent.config.dm_allowlist_changed", { action: "add", member_ids: [] }).applied, false);
+  assert.equal(applyConfigEvent(a, "agent.config.dm_allowlist_changed", { action: "set", member_ids: [] }).applied, true);
+  assert.deepEqual(a.dmAllowFrom, []);
 });
 
 test("group_mode_changed sets mode; silent removes the group entry", () => {
@@ -450,203 +450,6 @@ test("dropGroupFromReport removes the group from both surfaces", () => {
   assert.deepEqual(next.groups.map((g) => g.conversation_id), ["g2"]);
   // original untouched
   assert.deepEqual(payload.group_allowlist.sort(), ["g1", "g2"]);
-});
-
-// ─── reconcileAgentPolicy (I/O sequencing) ──────────────────────────────────
-interface Recorder {
-  puts: ReportedPolicyPayload[];
-  adopted: AccessLike[];
-  warnings: string[];
-}
-
-function harness(
-  localAccess: AccessLike,
-  marker: ReconcileMarker,
-  server: ServerPolicySnapshot | Error,
-  putBehavior: (payload: ReportedPolicyPayload, attempt: number) => void = () => {},
-) {
-  const rec: Recorder = { puts: [], adopted: [], warnings: [] };
-  const deps = {
-    localAccess,
-    marker,
-    getServerPolicy: async () => {
-      if (server instanceof Error) throw server;
-      return server;
-    },
-    putReportedPolicy: async (payload: ReportedPolicyPayload) => {
-      rec.puts.push(structuredClone(payload));
-      putBehavior(payload, rec.puts.length);
-      return {};
-    },
-    adoptAccess: (access: AccessLike) => {
-      rec.adopted.push(structuredClone(access));
-    },
-    warn: (m: string) => rec.warnings.push(m),
-  };
-  return { rec, deps };
-}
-
-test("reconcile seeds with exactly one PUT and an exact body when the server has no policy", async () => {
-  const local: AccessLike = { dmPolicy: "owner", groupPolicy: "allowlist", groups: { g1: { mode: "smart", allowFrom: [] } } };
-  const { rec, deps } = harness(local, EMPTY_RECONCILE_MARKER, { ...EMPTY_SERVER, updated_at: 0 });
-  const out = await reconcileAgentPolicy(deps);
-  assert.equal(out.action, "seed");
-  assert.equal(out.puts, 1);
-  assert.equal(rec.puts.length, 1);
-  assert.deepEqual(rec.puts[0], {
-    dm_policy: "owner",
-    dm_allowlist: [],
-    group_scope: "allowlist",
-    group_allowlist: ["g1"],
-    groups: [{ conversation_id: "g1", mode: "smart", allow_from: ["*"] }],
-  });
-  assert.equal(rec.adopted.length, 0);
-});
-
-test("reconcile does not PUT when the server has no policy row but carries group rows", async () => {
-  const { rec, deps } = harness({ groups: { g1: {} } }, EMPTY_RECONCILE_MARKER, {
-    ...EMPTY_SERVER,
-    updated_at: 0,
-    group_allowlist: ["gX"],
-    groups: [{ conversation_id: "gX", mode: "mention" }],
-  });
-  const out = await reconcileAgentPolicy(deps);
-  assert.equal(out.action, "noop");
-  assert.equal(rec.puts.length, 0);
-  assert.equal(rec.adopted.length, 0);
-});
-
-test("reconcile adopts and persists a newer server policy without PUTting", async () => {
-  // The 12:15:58 erasure in reverse: local is the stale empty state that came
-  // back from disk after a restart, the server holds the owner's real allowlist.
-  const local: AccessLike = { groupPolicy: "allowlist", groups: {} };
-  const { rec, deps } = harness(local, EMPTY_RECONCILE_MARKER, {
-    dm_policy: "owner",
-    dm_allowlist: [],
-    group_scope: "allowlist",
-    group_allowlist: ["g-real"],
-    groups: [{ conversation_id: "g-real", mode: "mention", allow_from: ["*"] }],
-    updated_at: 1756300000,
-  });
-  const out = await reconcileAgentPolicy(deps);
-  assert.equal(out.action, "adopt");
-  assert.equal(out.puts, 0);
-  assert.equal(rec.puts.length, 0);
-  assert.equal(rec.adopted.length, 1); // adoptAccess = live update + disk write
-  assert.deepEqual(Object.keys(rec.adopted[0].groups!), ["g-real"]);
-  assert.equal(out.marker.serverUpdatedAt, 1756300000);
-});
-
-test("reconcile never PUTs when the server read fails", async () => {
-  const local: AccessLike = { groupPolicy: "allowlist", groups: {} }; // stale/empty — the dangerous case
-  const err: any = new Error("upstream timeout");
-  err.status = 504;
-  const marker: ReconcileMarker = { serverUpdatedAt: 900, localFingerprint: "stale" };
-  const { rec, deps } = harness(local, marker, err);
-  const out = await reconcileAgentPolicy(deps);
-  assert.equal(out.action, "skipped");
-  assert.equal(out.puts, 0);
-  assert.equal(rec.puts.length, 0);
-  assert.equal(rec.adopted.length, 0);
-  assert.deepEqual(out.marker, marker); // unchanged, so the next cycle retries
-  assert.match(rec.warnings.join(" "), /not reporting this round/);
-});
-
-test("reconcile never PUTs when the server response is not an object", async () => {
-  const { rec, deps } = harness({ groups: {} }, EMPTY_RECONCILE_MARKER, "<html>gateway</html>" as any);
-  const out = await reconcileAgentPolicy(deps);
-  assert.equal(out.action, "skipped");
-  assert.equal(rec.puts.length, 0);
-});
-
-test("reconcile in steady state issues no PUT and writes nothing", async () => {
-  const local: AccessLike = { groupPolicy: "allowlist", groups: { g1: { mode: "mention", allowFrom: ["*"] } } };
-  const server: ServerPolicySnapshot = {
-    dm_policy: "owner",
-    dm_allowlist: [],
-    group_scope: "allowlist",
-    group_allowlist: ["g1"],
-    groups: [{ conversation_id: "g1", mode: "mention", allow_from: ["*"] }],
-    updated_at: 900,
-  };
-  const marker: ReconcileMarker = { serverUpdatedAt: 900, localFingerprint: policyFingerprint(local) };
-  const { rec, deps } = harness(local, marker, server);
-  const out = await reconcileAgentPolicy(deps);
-  assert.equal(out.action, "noop");
-  assert.equal(rec.puts.length, 0);
-  assert.equal(rec.adopted.length, 0);
-  // and a second identical round stays quiet
-  const again = await reconcileAgentPolicy({ ...deps, marker: out.marker });
-  assert.equal(again.action, "noop");
-  assert.equal(rec.puts.length, 0);
-});
-
-test("reconcile drops the group a 404 blames and retries once", async () => {
-  // Agent was removed from g-left; cws-comm's verifyAgentGroupMember answers
-  // 404 and the BFF passes the downstream message through as detail.
-  const local: AccessLike = { groupPolicy: "allowlist", groups: { "g-stay": {}, "g-left": {} } };
-  const { rec, deps } = harness(local, EMPTY_RECONCILE_MARKER, { ...EMPTY_SERVER, updated_at: 0 }, (payload, attempt) => {
-    if (attempt === 1) {
-      const err: any = new Error("group g-left: not found");
-      err.status = 404;
-      throw err;
-    }
-    assert.equal(payload.group_allowlist.includes("g-left"), false);
-  });
-  const out = await reconcileAgentPolicy(deps);
-  assert.equal(out.action, "seed");
-  assert.equal(out.puts, 2);
-  assert.deepEqual(rec.puts[0].group_allowlist.sort(), ["g-left", "g-stay"]);
-  assert.deepEqual(rec.puts[1].group_allowlist, ["g-stay"]);
-  assert.deepEqual(rec.puts[1].groups.map((g) => g.conversation_id), ["g-stay"]);
-  assert.match(rec.warnings.join(" "), /dropping it and retrying once/);
-});
-
-test("reconcile treats a 404 that names no reported group as a real failure, not a missing endpoint", async () => {
-  const local: AccessLike = { groupPolicy: "allowlist", groups: { g1: {} } };
-  const marker: ReconcileMarker = { serverUpdatedAt: 900, localFingerprint: "old" };
-  const { rec, deps } = harness(
-    local,
-    marker,
-    { ...EMPTY_SERVER, group_scope: "allowlist", updated_at: 900 },
-    () => {
-      const err: any = new Error("404 page not found");
-      err.status = 404;
-      throw err;
-    },
-  );
-  const out = await reconcileAgentPolicy(deps);
-  assert.equal(out.action, "failed");
-  assert.equal(out.puts, 1); // no blind retry
-  assert.deepEqual(out.marker, marker); // marker held back so the next cycle retries
-  const warned = rec.warnings.join(" ");
-  assert.match(warned, /naming no group we reported/);
-  assert.equal(/endpoint not available/.test(warned), false);
-});
-
-test("reconcile gives up after one group-drop retry instead of looping", async () => {
-  const local: AccessLike = { groupPolicy: "allowlist", groups: { g1: {}, g2: {} } };
-  const { rec, deps } = harness(local, EMPTY_RECONCILE_MARKER, { ...EMPTY_SERVER, updated_at: 0 }, (payload) => {
-    const err: any = new Error(`group ${payload.group_allowlist[0]}: not found`);
-    err.status = 404;
-    throw err;
-  });
-  const out = await reconcileAgentPolicy(deps);
-  assert.equal(out.action, "failed");
-  assert.equal(out.puts, 2);
-  assert.equal(rec.puts.length, 2);
-  const warned = rec.warnings.join(" ");
-  assert.match(warned, /again: .* giving up this round/);
-  assert.equal(/naming no group we reported/.test(warned), false);
-});
-
-test("reconcile reports a mode:silent group by leaving it out of the payload", async () => {
-  const local: AccessLike = { groupPolicy: "allowlist", groups: { g1: { mode: "mention" }, hushed: { mode: "silent" } } };
-  const { rec, deps } = harness(local, EMPTY_RECONCILE_MARKER, { ...EMPTY_SERVER, updated_at: 0 });
-  const out = await reconcileAgentPolicy(deps);
-  assert.equal(out.action, "seed");
-  assert.deepEqual(rec.puts[0].group_allowlist, ["g1"]);
-  assert.deepEqual(rec.puts[0].groups.map((g) => g.conversation_id), ["g1"]);
 });
 
 test("adopting a server policy keeps a local silent group the server cannot represent", () => {

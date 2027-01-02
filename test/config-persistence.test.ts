@@ -20,7 +20,7 @@ const cases = [
   },
   {
     field: "access",
-    mode: "auto",
+    mode: "none",
     write: (config: Parameters<typeof writeOpenMaxAccess>[0]) =>
       writeOpenMaxAccess(config, { dmAllowFrom: ["member"] }),
     expected: { dmAllowFrom: ["member"] },
@@ -79,5 +79,33 @@ for (const { field, mode, write, expected } of cases) {
 
     assert.equal(calls, 1);
     assert.deepEqual(live, initialConfig());
+  });
+}
+
+for (const ownerFirst of [true, false]) {
+  test(`legacy writes keep Owner and access when saving ${ownerFirst ? "Owner first" : "access first"}`, async () => {
+    const stale = initialConfig();
+    const writes: ReturnType<typeof initialConfig>[] = [];
+    const config = {
+      loadConfig: () => stale,
+      async writeConfigFile(draft: ReturnType<typeof initialConfig>) { writes.push(draft); },
+    };
+    const owner = { member_id: "new-owner", name: "New Owner" };
+    const access = { dmPolicy: "open" as const };
+
+    if (ownerFirst) {
+      await writeOpenMaxOwner(config, owner.member_id, owner.name);
+      await writeOpenMaxAccess(config, access, owner);
+    } else {
+      await writeOpenMaxAccess(config, access);
+      await writeOpenMaxOwner(config, owner.member_id, owner.name, access);
+    }
+
+    assert.equal(writes.length, 2);
+    const expected = initialConfig();
+    expected.channels.openmax.owner = { memberId: owner.member_id, name: owner.name };
+    expected.channels.openmax.access = access;
+    assert.deepEqual(writes[1], expected);
+    assert.deepEqual(stale, initialConfig());
   });
 }

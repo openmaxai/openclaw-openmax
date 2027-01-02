@@ -28,9 +28,8 @@ import {
 // in helpers.ts so they run under `node --test` without the OpenClaw host.
 import {
   type ContextBlocks,
-  EMPTY_RECONCILE_MARKER,
-  type ReconcileMarker,
-  applyConfigEvent,
+  ORG_SYNC_INTERVAL_MS,
+  PolicySync,
   buildAccessSnapshot,
   buildInboundBody,
   escapeXml,
@@ -38,7 +37,6 @@ import {
   labelMedia,
   writeOpenMaxAccess,
   writeOpenMaxOwner,
-  reconcileAgentPolicy,
   resolveQueueModeOverride,
 } from "./helpers.ts";
 
@@ -254,24 +252,10 @@ interface BridgeState {
   orgConfig: any;
   memberNames: Map<string, string>;
   ownerSyncTimer?: ReturnType<typeof setInterval>;
-  /** Debounce handle for the event-driven reconcile. */
-  policyReconcileTimer?: ReturnType<typeof setTimeout>;
-  /** Serializes reconcile rounds so a debounced run and the periodic tick
-   *  cannot interleave two GET/PUT pairs against the same policy. */
-  policyReconcileChain?: Promise<void>;
-  /** What the last completed reconcile saw. Per-bridge and in-memory: a fresh
-   *  bridge starts with an empty marker and therefore takes the server's
-   *  stored policy as authoritative on its first round. */
-  policyMarker: ReconcileMarker;
+  policy: PolicySync;
+  savedAccess?: OpenMaxAccessConfig;
+  stopping?: Promise<void>;
 }
-
-// Periodic owner + self-display-name pull from cws-core. The event-driven path
-// (owner_changed → syncOwnerFromCore) covers live edits; this timer is the
-// heal-on-a-schedule safety net that mirrors zylos-openmax's 5-min
-// `owner-config-sync` task (comm-bridge.js periodicSync) — it also lets the
-// display_name hydrate once member_id is written back if the WS-open barrier
-// missed it. The SDK arms no owner timer of its own.
-const OWNER_SYNC_INTERVAL_MS = 5 * 60 * 1000;
 
 let state: BridgeState | null = null;
 const savedOwners = new WeakMap<object, NonNullable<OpenMaxChannelConfig["owner"]>>();
@@ -310,11 +294,11 @@ function getRestStack(acct: OpenMaxChannelConfig): RestStack {
 }
 
 // ─── Owner persistence (SDK onOwnerBind / onOwnerNameHint callbacks) ─────────
-async function persistOwner(hostConfig: object, memberId: string, name: string): Promise<void> {
+async function persistOwner(st: BridgeState, memberId: string, name: string): Promise<void> {
   const runtime = getRuntime() as any;
   try {
-    await writeOpenMaxOwner(runtime.config, memberId, name);
-    savedOwners.set(hostConfig, { memberId, name });
+    await writeOpenMaxOwner(runtime.config, memberId, name, st.savedAccess);
+    savedOwners.set(st.hostConfig, { memberId, name });
     console.log(`[openmax] owner persisted: member_id=${memberId} name="${name}"`);
   } catch (err: any) {
     console.error(`[openmax] owner persist failed: ${err?.message}`);
@@ -323,10 +307,12 @@ async function persistOwner(hostConfig: object, memberId: string, name: string):
 
 // The live access policy is already updated when this runs. Persist it so
 // the change survives a restart.
-async function persistAccess(access: OpenMaxAccessConfig): Promise<void> {
+async function persistAccess(st: BridgeState, access: OpenMaxAccessConfig): Promise<void> {
+  // Only an adopted or reported policy is eligible for the next Owner write.
+  st.savedAccess = buildAccessSnapshot(access);
   const runtime = getRuntime() as any;
   try {
-    await writeOpenMaxAccess(runtime.config, access);
+    await writeOpenMaxAccess(runtime.config, access, st.orgConfig.owner);
   } catch (err: any) {
     console.error(`[openmax] access persist failed: ${err?.message}`);
   }
@@ -413,7 +399,7 @@ async function syncOwnerFromCore(st: BridgeState, signal?: AbortSignal): Promise
   // restart) and persist to config.json via the existing owner-write path.
   orgConfig.owner = { member_id: coreOwnerId, name: ownerName };
   console.log(`[openmax] owner synced from core: ${localOwnerId || "(none)"} → ${coreOwnerId}${ownerName ? ` (${ownerName})` : ""}`);
-  await persistOwner(st.hostConfig, coreOwnerId, ownerName);
+  await persistOwner(st, coreOwnerId, ownerName);
 }
 
 async function syncLiveOwner(st: BridgeState): Promise<void> {
@@ -425,106 +411,26 @@ async function syncLiveOwner(st: BridgeState): Promise<void> {
   }
 }
 
-// ─── Policy reconcile with cws-comm (read first, then decide) ────────────────
-// This replaces the unconditional full PUT that zylos-openmax does on its
-// periodic tick (comm-bridge.js syncConfigToComm). That design has no recovery
-// path: cws-comm drops agent.config.* events for an offline agent and never
-// replays them (agent_config_relay.go), so owner edits made while the agent is
-// down never reach it — and the next full PUT then overwrote the server's real
-// values with the agent's stale ones, wiping a populated group_allowlist and
-// deleting its per-group rows.
-//
-// Decision logic and payload shaping are pure and unit-tested in helpers.ts
-// (decideReconcile / reconcileAgentPolicy). This function is only the I/O
-// binding: GET the server policy, then seed / adopt / push / do nothing. There
-// is no route from a failed GET to a PUT.
-async function reconcilePolicyWithComm(st: BridgeState): Promise<void> {
-  const orgConfig = st.orgConfig;
-  const selfMemberId = orgConfig?.self?.member_id;
-  // member_id lands on the token exchange (onMemberId); until then there is
-  // nothing to reconcile against — the next tick retries.
-  if (!selfMemberId) return;
-  if (!orgConfig.access) orgConfig.access = {};
-
-  const outcome = await reconcileAgentPolicy({
-    localAccess: orgConfig.access,
-    marker: st.policyMarker,
-    getServerPolicy: () =>
-      st.http.getForOrg(orgConfig.org_id, st.http.apiPath(`/agents/${selfMemberId}/policy`)),
-    putReportedPolicy: (payload) =>
-      st.http.putForOrg(orgConfig.org_id, st.http.apiPath(`/agents/${selfMemberId}/reported-policy`), payload),
-    adoptAccess: async (access) => {
-      // Live first (decideInbound re-reads orgConfig.access per call), then
-      // durable through the same write path a policy event uses.
-      orgConfig.access = access;
-      await persistAccess(access);
-    },
-    log: (m: string) => console.log(`[openmax] ${m}`),
-    warn: (m: string) => console.warn(`[openmax] ${m}`),
-  });
-  st.policyMarker = outcome.marker;
-}
-
-/** Run reconciles one at a time, in call order. */
-function queuePolicyReconcile(st: BridgeState): Promise<void> {
-  st.policyReconcileChain = (st.policyReconcileChain ?? Promise.resolve())
-    .then(() => reconcilePolicyWithComm(st))
-    .catch((err: any) => console.warn(`[openmax] policy reconcile failed: ${err?.message}`));
-  return st.policyReconcileChain;
-}
-
-// Coalescing window for the event-driven reconcile. The settings page saves one
-// user-visible policy change as SEVERAL sequential writes (e.g. set-group-scope
-// followed by group-allowlist add), each arriving as its own agent.config.*
-// event. Acting on the first event immediately would report a policy that does
-// not yet include the second write, racing the owner's own save.
-const POLICY_RECONCILE_DEBOUNCE_MS = 3_000;
-
-/** Trailing-edge debounce: every event pushes the deadline out, so the round
- *  always runs after the last event of a burst — none is dropped. */
-function schedulePolicyReconcile(st: BridgeState): void {
-  if (st.policyReconcileTimer) clearTimeout(st.policyReconcileTimer);
-  st.policyReconcileTimer = setTimeout(() => {
-    st.policyReconcileTimer = undefined;
-    void queuePolicyReconcile(st);
-  }, POLICY_RECONCILE_DEBOUNCE_MS);
-  st.policyReconcileTimer.unref?.();
-}
-
-// SDK onConfigEvent seam: the bridge classifies agent.config.* system frames,
-// applies the "not for us" target check, and hands us { event, data }. We mutate
-// the orgConfig record the SDK's decideInbound gate reads (live effect, no
-// restart) and persist for durability. That record is the plugin's own copy —
-// decideInbound re-reads orgConfig.access on every call, so mutating it in place
-// is still immediate, while openclaw's config snapshot stays untouched so the
-// persist actually produces a diff. owner_changed is routed to
-// syncOwnerFromCore; the six access events go through the pure applyConfigEvent.
-async function handleConfigEvent(orgConfig: any, evt: { event: string; data: any }): Promise<void> {
+// Access events are queued behind the first successful policy read, then
+// applied live and reported as a complete snapshot by this account's queue.
+async function handleConfigEvent(st: BridgeState, orgConfig: any, evt: { event: string; data: any }): Promise<void> {
+  if (state !== st || st.orgConfig !== orgConfig) return;
   const { event, data } = evt;
 
   if (event === "agent.config.owner_changed") {
     const oldOwner = data?.old_owner_member_id;
     const newOwner = data?.new_owner_member_id;
     console.log(`[openmax] owner_changed event: ${oldOwner || "(none)"} → ${newOwner || "(none)"} by=${data?.changed_by || "?"} reason=${data?.reason || "?"}`);
-    const st = state;
-    if (st?.orgConfig === orgConfig) await syncLiveOwner(st);
+    await syncLiveOwner(st);
     return;
   }
 
-  orgConfig.access = orgConfig.access || {};
-  const result = applyConfigEvent(orgConfig.access, event, data);
+  const result = st.policy.apply(event, data);
   if (!result.applied) {
     console.warn(`[openmax] config event ${event} not applied: ${result.note}`);
     return;
   }
-  console.log(`[openmax] config updated: ${result.summary} (by ${data?.changed_by || "?"})`);
-  // Live effect is already done (mutated orgConfig.access in place). Persist so
-  // the edit survives a restart.
-  await persistAccess(orgConfig.access);
-  // Reconcile with cws-comm shortly after the burst settles, rather than
-  // pushing our whole policy at the tail of every single event. Best-effort.
-  const st = state;
-  if (st) schedulePolicyReconcile(st);
+  console.log(`[openmax] config event accepted: ${result.summary} (by ${data?.changed_by || "?"})`);
 }
 
 async function fetchGroupContext(
@@ -966,24 +872,55 @@ async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: 
       loadConfig: () => ({ orgs: { [acct.orgId || ""]: orgConfig } }),
       onOwnerBind: (_slug: string, memberId: string, displayName: string) => {
         orgConfig.owner = { member_id: memberId, name: displayName || "" };
-        void persistOwner(hostConfig, memberId, displayName);
+        void persistOwner(st, memberId, displayName);
       },
       onOwnerNameHint: (_orgId: string, name: string) => {
         // Defensive: the SDK only emits the hint for a bound owner, but never
         // persist a name without a member_id (it would drop the binding).
         if (!orgConfig.owner?.member_id || !name) return;
         orgConfig.owner.name = name;
-        void persistOwner(hostConfig, orgConfig.owner.member_id, name);
+        void persistOwner(st, orgConfig.owner.member_id, name);
       },
       // agent.config.* platform events (page/admin policy edits + owner_changed).
       // The SDK classifies + target-checks the frame and hands us {event,data};
       // handleConfigEvent mutates this same orgConfig live and persists.
-      onConfigEvent: (oc: any, evt: { event: string; data: any }) => handleConfigEvent(oc, evt),
+      onConfigEvent: (oc: any, evt: { event: string; data: any }) => handleConfigEvent(st, oc, evt),
       onOrgTerminated: (org: any, code: number, reason: string) => {
         log?.error?.(`openmax: org ${org?.org_id} terminated code=${code} reason="${reason || ""}"`);
       },
     },
     reporters: { version: PLUGIN_VERSION },
+  });
+
+  const policyRequests = new AbortController();
+  const policyHttp = new CwsHttpClient({
+    baseUrl: acct.coreUrl,
+    apiKey: acct.agentToken,
+    tokenManager,
+    resolveDefaultOrgId: () => acct.orgId || "",
+    logger,
+    fetch: (url: RequestInfo | URL, init?: RequestInit) => fetch(url, {
+      ...init,
+      signal: AbortSignal.any([policyRequests.signal, AbortSignal.timeout(4_000)]),
+    }),
+  });
+  const policyPath = (suffix: string) => {
+    const memberId = orgConfig.self.member_id;
+    if (!memberId) throw new Error("self member_id unavailable");
+    return policyHttp.apiPath(`/agents/${memberId}/${suffix}`);
+  };
+  const policy = new PolicySync({
+    getAccess: () => orgConfig.access,
+    setAccess: (access) => { orgConfig.access = access; },
+    getServerPolicy: () => policyHttp.getForOrg(orgConfig.org_id, policyPath("policy")),
+    putReportedPolicy: (payload) => policyHttp.putForOrg(orgConfig.org_id, policyPath("reported-policy"), payload),
+    persistAccess: async (access) => {
+      if (signal?.aborted && state !== st) return;
+      await persistAccess(st, access);
+    },
+    cancelRequests: () => policyRequests.abort(),
+    log: (message) => logger.info(`[openmax] ${message}`),
+    warn: (message) => logger.warn(`[openmax] ${message}`),
   });
 
   // state must be live before start(): inbound frames can arrive as soon as the
@@ -996,10 +933,12 @@ async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: 
     comm: new CommService(http),
     orgConfig,
     memberNames: new Map(),
-    policyMarker: EMPTY_RECONCILE_MARKER,
+    policy,
   };
   try {
     await syncStartupOwner(st, tokenManager, logger, signal);
+    signal?.throwIfAborted();
+    await policy.reconcile();
     signal?.throwIfAborted();
 
     state = st;
@@ -1016,9 +955,8 @@ async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: 
     // Reconcile policy with cws-comm AFTER the owner pull, on the same 5-min
     // cadence. Also the recovery path for edits missed while offline: the
     // server's stored policy wins whenever we have not seen it before.
-    // Keep writes sequential for hosts whose legacy writer replaces the config.
-    void syncLiveOwner(st).then(() => queuePolicyReconcile(st));
-  }, OWNER_SYNC_INTERVAL_MS);
+    void syncLiveOwner(st).then(() => policy.reconcile());
+  }, ORG_SYNC_INTERVAL_MS);
   st.ownerSyncTimer.unref?.();
   return st;
 }
@@ -1029,20 +967,22 @@ async function startBridge(hostConfig: object, acct: OpenMaxChannelConfig, log: 
 async function stopBridge(target?: BridgeState): Promise<void> {
   const st = target ?? state;
   if (!st) return;
-  if (state === st) state = null;
+  if (st.stopping) return st.stopping;
   if (st.ownerSyncTimer) {
     clearInterval(st.ownerSyncTimer);
     st.ownerSyncTimer = undefined;
   }
-  if (st.policyReconcileTimer) {
-    clearTimeout(st.policyReconcileTimer);
-    st.policyReconcileTimer = undefined;
-  }
-  try {
-    await st.bridge.stop();
-  } catch {
-    /* stopping a half-started bridge must not throw out of the gateway */
-  }
+  // Keep accepting policy events while the host drains the current bridge.
+  st.stopping = (async () => {
+    await st.policy.stop();
+    if (state === st) state = null;
+    try {
+      await st.bridge.stop();
+    } catch {
+      /* stopping a half-started bridge must not throw out of the gateway */
+    }
+  })();
+  return st.stopping;
 }
 
 // ─── Channel plugin ──────────────────────────────────────────

@@ -59,6 +59,7 @@ export async function startOwnerFixture(record, readOwner, { serverOwner = owner
   const connections = [];
   const sockets = new WebSocketServer({ noServer: true });
   const tickets = new Set();
+  let policy = { updated_at: 0 };
   let memberReadFailures = 0;
   let modelDelayMs = 0;
   let modelRequests = 0;
@@ -145,6 +146,11 @@ export async function startOwnerFixture(record, readOwner, { serverOwner = owner
         }
       }
       if (await route?.({ path, method, body, reply: (payload, status) => replyJson(response, payload, status) })) return;
+      if (path === `/agents/${agentId}/policy` && method === "GET") return replyJson(response, policy);
+      if (path === `/agents/${agentId}/reported-policy` && method === "PUT") {
+        policy = { ...body, updated_at: policy.updated_at + 1 };
+        return replyJson(response, {});
+      }
       // Optional SDK online/metric reporting may differ across locked SDKs.
       if (/^\/agents\//.test(path)) return replyJson(response, {});
       fatal ??= new Error(`Unexpected loopback request ${method} ${path}`);
